@@ -3,3 +3,4 @@ machine_learning/checkpoints/**
 venv/
 env/
 .venv/
+howto.txt

@@ -138,6 +138,77 @@ def greedy_bid(obs: Dict[str, Any]) -> List[str]:
     candidates.sort(key=lambda g: (hold_value(g), COLORS.index(g) if g in COLORS else -1))
     return [candidates[0]] if candidates else []
 
+from collections import Counter
+
+def rule_based_bid(obs: Dict[str, Any]) -> List[str]:
+    """
+    ai_bot_apex.py の smart_bid() を train.py 用にラップしたもの。
+    obs は env.get_obs() の戻り値。
+    """
+    hand     = obs["my_hand"]
+    offer    = obs["offer"]
+    forbidden = set(offer)
+
+    if not hand:
+        return []
+
+    # observed_discards の代わりに捨て場情報を使う
+    discard_pile = obs["trash_pile"]
+
+    my_counts      = Counter(hand)
+    discard_counts = Counter(discard_pile)
+
+    def get_dynamic_score(c: str) -> float:
+        if c == "gold":
+            return 100.0
+        if discard_counts[c] >= 3:
+            return -10.0
+        return (my_counts[c] * 2.0) - (discard_counts[c] * 3.0)
+
+    all_colors = set(hand + discard_pile + offer)
+    scores = {c: get_dynamic_score(c) for c in all_colors}
+
+    normal_colors = [c for c in scores if c != "gold"]
+    normal_colors.sort(key=lambda c: scores[c], reverse=True)
+
+    keepers = set()
+    if len(normal_colors) > 0 and scores[normal_colors[0]] > -2.0:
+        keepers.add(normal_colors[0])
+    if len(normal_colors) > 1 and scores[normal_colors[1]] > -2.0:
+        keepers.add(normal_colors[1])
+
+    ev_val = {}
+    for c in all_colors:
+        if c == "gold":
+            ev_val[c] = 1.5
+        elif c in keepers:
+            ev_val[c] = 1.5
+        else:
+            ev_val[c] = -1.0
+
+    offer_ev = sum(ev_val.get(c, 0.0) for c in offer)
+
+    valid_stones  = [c for c in hand if c not in forbidden]
+    valid_trash   = [c for c in valid_stones if ev_val.get(c, -1.0) == -1.0]
+    valid_keepers = [c for c in valid_stones if ev_val.get(c, -1.0) == 1.5]
+
+    # ゴミを最大投棄
+    if valid_trash:
+        if offer_ev + len(valid_trash) > 0.1:
+            return valid_trash
+        else:
+            return []
+
+    # 手札がKeeperと金のみの場合
+    if offer_ev >= 2.0 and valid_keepers:
+        valid_keepers.sort(key=lambda c: scores.get(c, 0))
+        max_k = int((offer_ev - 0.5) / 1.5)
+        if max_k > 0:
+            bid_size = min(len(valid_keepers), max_k, max(1, len(offer)))
+            return valid_keepers[:bid_size]
+
+    return []
+
 
 # =============================================================================
 # Logger
@@ -181,28 +252,16 @@ class Logger:
 # Rollout（データ収集）
 # =============================================================================
 def collect_rollout(
-    env:    FafnirEnv,
-    agent:  PPOAgent,
-    n_steps: int,
+    env:      FafnirEnv,
+    agent:    PPOAgent,
+    n_steps:  int,
     win_bonus: float,
+    self_play: bool = False,   # ← 追加: Trueで自己対戦
 ) -> Tuple[float, int]:
-    """
-    n_steps ステップ分の対戦データを収集して agent.buffer に積む。
-
-    自己対戦なので P0・P1 ともに同じネットワークで行動する。
-    Buffer には P0 視点の遷移のみ記録する
-    （P1 も記録したい場合は後述のコメントを参照）。
-
-    Returns
-    -------
-    total_reward : P0 が今回の rollout で得た累計報酬
-    steps_done   : 実際に収集したステップ数（n_steps と同じ）
-    """
 
     total_reward = 0.0
     steps = 0
 
-    # ゲームが終わっていたらリセット
     if env.game is None or env.game.phase == "GAME_END":
         env.reset()
 
@@ -210,24 +269,24 @@ def collect_rollout(
         obs0 = env.get_obs(0)
         obs1 = env.get_obs(1)
         sv0  = env.get_state_vector(0)
-        sv1  = env.get_state_vector(1)
 
-        # 両プレイヤーが行動を選択
         bid0, t0 = agent.select_action(obs0, sv0)
-        bid1, _  = agent.select_action(obs1, sv1)
+
+        # ── 対戦相手の切り替え ──
+        if self_play:
+            sv1  = env.get_state_vector(1)
+            bid1, _ = agent.select_action(obs1, sv1)
+        else:
+            bid1 = rule_based_bid(obs1)
 
         obs_list, rewards, done, info = env.step([bid0, bid1])
 
-        # ── 報酬の設計 ──
-        # ラウンド終了時のみ相対報酬を与える（中間は0）
-        # 相対報酬: P0 の獲得点 - P1 の獲得点
         if info["round_end"]:
             adds = info.get("score_adds", [0, 0])
             step_reward = float(adds[0]) - float(adds[1])
         else:
             step_reward = 0.0
 
-        # ゲーム終了ボーナス
         if done:
             if info.get("game_winner") == 0:
                 step_reward += win_bonus
@@ -274,7 +333,7 @@ def evaluate_vs_greedy(
             bid0, _ = agent.select_action(obs0, sv0)
 
             # P1: 貪欲法
-            bid1 = greedy_bid(obs1)
+            bid1 = rule_based_bid(obs1) # greedy_bid(obs1)  # より単純な貪欲法も試せる
 
             _, _, done, info = env.step([bid0, bid1])
 
@@ -335,15 +394,31 @@ def train(args: argparse.Namespace):
     env.reset()
     start_time = time.time()
 
+    self_play   = False   # 現在のフェーズ管理フラグ
+    win_rate    = None    # 直近の評価勝率
+
     # ── イテレーションループ ──
     for iter_i in range(1, args.n_iters + 1):
 
-        # 1. データ収集
+        # ── フェーズ切り替え判定 ──
+        if not self_play:
+            # 条件①: 勝率が閾値を超えた
+            rate_ok = (win_rate is not None and win_rate >= args.phase_win_rate)
+            # 条件②: 試合数が上限に達した
+            iter_ok = (iter_i > args.phase_max_iter)
+
+            if rate_ok or iter_ok:
+                self_play = True
+                reason = f"勝率{win_rate:.1%}" if rate_ok else f"{iter_i}iter到達"
+                print(f"\n🔄 [iter {iter_i}] 自己対戦フェーズへ移行 （理由: {reason}）\n")
+
+        # ── データ収集 ──
         total_reward, _ = collect_rollout(
-            env       = env,
-            agent     = agent,
-            n_steps   = args.n_steps,
-            win_bonus = args.win_bonus,
+            env        = env,
+            agent      = agent,
+            n_steps    = args.n_steps,
+            win_bonus  = args.win_bonus,
+            self_play  = self_play,    # ← フラグを渡すだけ
         )
         mean_reward = total_reward / args.n_steps
 
@@ -370,14 +445,13 @@ def train(args: argparse.Namespace):
                 f"  entropy={stats.get('entropy', 0):.3f}"
             )
 
-        # 5. 定期評価
-        win_rate = None
+        # 定期評価（ルールベース対戦の勝率を常に記録）
         if iter_i % args.eval_interval == 0:
-            win_rate = evaluate_vs_greedy(agent, n_games=args.eval_games)
+            win_rate = evaluate_vs_greedy(agent, n_games=args.eval_games) #内部ではルールベース
+            phase_str = "自己対戦" if self_play else "ルールベース"
             print(
-                f"  ★ 評価 [iter {iter_i}]"
-                f"  vs 貪欲法 勝率: {win_rate:.1%}"
-                f"  ({int(win_rate * args.eval_games)}/{args.eval_games} 勝)"
+                f"  ★ 評価 [iter {iter_i}] フェーズ={phase_str}"
+                f"  vs ルールベース勝率: {win_rate:.1%}"
             )
 
         # 6. ログ記録
@@ -429,6 +503,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--checkpoint-dir", type=str, default=CHECKPOINT_DIR, help="チェックポイント保存先")
     p.add_argument("--log-path",       type=str, default=LOG_PATH,       help="ログ CSV パス")
     p.add_argument("--resume",         type=str, default="",             help="再開するチェックポイントのパス")
+
+    p.add_argument("--phase-win-rate", type=float, default=0.75,help="自己対戦に移行する勝率閾値(デフォルト75%%)")
+    p.add_argument("--phase-max-iter", type=int,   default=500, help="強制的に自己対戦に移行するiter数(デフォルト500)")
 
     return p.parse_args()
 
