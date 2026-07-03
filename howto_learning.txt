@@ -1,0 +1,14 @@
+#学習実行コマンド
+python train.py --n-iters 2000 --n-steps 512 --eval-games 100
+
+#勝利報酬無し
+python train.py --n-iters 2000 --n-steps 512 --eval-games 100 --win-bonus 0.0 --checkpoint-dir checkpoints_none_bonus
+
+#エントロピー高め
+python train.py --n-iters 4000 --n-steps 512 --eval-games 100 --phase-win-rate 0.85 --phase-max-iter 1000 --checkpoint-dir checkpoints_ver2
+
+#マイナス得点にペナルティ
+python train.py --n-iters 4000 --n-steps 512 --eval-games 100 --phase-win-rate 0.80 --phase-max-iter 1000 --checkpoint-dir checkpoints/checkpoints_ver3
+
+#後から競りを評価
+python train.py --n-iters 4000 --n-steps 512 --eval-games 50 --phase-win-rate 0.80 --phase-max-iter 1000 --checkpoint-dir checkpoints/checkpoints_ver4

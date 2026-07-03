@@ -91,6 +91,8 @@ from fafnir_env import (
 from network import ALL_COLORS
 from agent import PPOAgent
 
+from dataclasses import dataclass, field
+
 # =============================================================================
 # ハイパーパラメータ（デフォルト値）
 # =============================================================================
@@ -256,7 +258,7 @@ def collect_rollout(
     agent:    PPOAgent,
     n_steps:  int,
     win_bonus: float,
-    self_play: bool = False,   # ← 追加: Trueで自己対戦
+    self_play: bool = False,
 ) -> Tuple[float, int]:
 
     total_reward = 0.0
@@ -272,7 +274,6 @@ def collect_rollout(
 
         bid0, t0 = agent.select_action(obs0, sv0)
 
-        # ── 対戦相手の切り替え ──
         if self_play:
             sv1  = env.get_state_vector(1)
             bid1, _ = agent.select_action(obs1, sv1)
@@ -284,6 +285,39 @@ def collect_rollout(
         if info["round_end"]:
             adds = info.get("score_adds", [0, 0])
             step_reward = float(adds[0]) - float(adds[1])
+
+            # ── ペナルティ計算 ──────────────────────────────
+            # ラウンド終了時点の ranked から1位・2位色を取得
+            ranked = info.get("ranked", [])
+            first  = ranked[0][0] if len(ranked) > 0 else None
+            second = ranked[1][0] if len(ranked) > 1 else None
+
+            # ラウンド終了直前の自分の手元（obs0はstep前の観測）
+            my_stones = obs0["my_hand"]
+
+            penalty = 0.0
+            from collections import Counter
+            stone_counts = Counter(my_stones)
+
+            for color, cnt in stone_counts.items():
+                if color == "gold":
+                    continue  # 金はペナルティなし
+
+                if cnt >= PENALTY_THRESHOLD:
+                    # 5枚以上保有 → 0点化ペナルティ
+                    # 本来得られるはずだった点数を丸ごと失う損失として加算
+                    if color == first:
+                        penalty += cnt * 3.0
+                    elif color == second:
+                        penalty += cnt * 2.0
+                    # その他色は元々-1点なので追加ペナルティなし
+
+                elif color != first and color != second:
+                    # -1点色を持ち続けたペナルティ
+                    penalty += cnt * 1.0  # 1枚あたり1.0のペナルティ
+
+            step_reward -= penalty
+
         else:
             step_reward = 0.0
 
@@ -302,6 +336,184 @@ def collect_rollout(
 
         if done:
             env.reset()
+
+    return total_reward, steps
+
+from dataclasses import dataclass, field
+
+@dataclass
+class RoundStep:
+    """
+    ラウンド中の1ターン分の記録。
+    報酬はラウンド終了後に後付けする。
+    """
+    transition: Transition      # agent.py の Transition（reward は後で設定）
+    bid_stones: List[str]       # このターンに入札した宝石リスト
+    held_stones: List[str]      # このターン入札前の手元（obs0["my_hand"]）
+    won_auction: bool           # このターンの競りに勝ったか
+
+
+def _evaluate_bid_retroactively(
+    step:        RoundStep,
+    ranked:      List[Tuple[str, int]],
+    adds:        List[int],
+    turn_index:  int,    # ← 追加: ラウンド内の何ターン目か（0始まり）
+    total_turns: int,    # ← 追加: ラウンドの総ターン数
+) -> float:
+    """
+    ラウンド結果を見てから、そのターンの入札を採点する。
+    終盤ターンほど評価値が大きくなる時間的重みを適用する。
+    """
+    first  = ranked[0][0] if len(ranked) > 0 else None
+    second = ranked[1][0] if len(ranked) > 1 else None
+
+    def color_value(color: str) -> float:
+        if color == "gold":
+            return 1.0
+        if color == first:
+            return 3.0
+        if color == second:
+            return 2.0
+        return -1.0
+
+    # ── 時間的重み ──────────────────────────────────────
+    # turn_index=0（序盤）→ weight小
+    # turn_index=total_turns-1（終盤）→ weight大
+    # 例: 10ターンのラウンドなら
+    #   1ターン目: weight = 0.2 + 0.8 * (0/9)  = 0.20
+    #   5ターン目: weight = 0.2 + 0.8 * (4/9)  = 0.56
+    #  10ターン目: weight = 0.2 + 0.8 * (9/9)  = 1.00
+    if total_turns <= 1:
+        time_weight = 1.0
+    else:
+        progress = turn_index / (total_turns - 1)  # 0.0〜1.0
+        time_weight = 0.2 + 0.8 * progress         # 0.2〜1.0
+
+    # ── 入札した石の評価 ──────────────────────────────
+    reward = 0.0
+    for stone in step.bid_stones:
+        val = color_value(stone)
+        if val < 0:
+            reward += abs(val) * 0.5
+        else:
+            reward -= val * 0.5
+
+    # ── 手元に持ち続けた石の評価 ──────────────────────
+    from collections import Counter
+    held_counts = Counter(step.held_stones)
+    bid_counts  = Counter(step.bid_stones)
+
+    for color, cnt in held_counts.items():
+        kept = cnt - bid_counts.get(color, 0)
+        if kept <= 0:
+            continue
+        val = color_value(color)
+        if val > 0:
+            reward += val * kept * 0.3
+        else:
+            reward -= abs(val) * kept * 0.3
+
+    # ── 競りに勝ったボーナス ──────────────────────────
+    if step.won_auction:
+        reward += 0.5
+
+    # ── 時間的重みを適用 ──────────────────────────────
+    reward *= time_weight
+
+    return reward
+
+
+def collect_rollout_with_round_eval(
+    env:       FafnirEnv,
+    agent:     PPOAgent,
+    n_steps:   int,
+    win_bonus: float,
+    self_play: bool = False,
+) -> Tuple[float, int]:
+    """
+    ラウンド終了後に各ターンを遡って評価するrollout。
+    """
+    total_reward = 0.0
+    steps = 0
+
+    if env.game is None or env.game.phase == "GAME_END":
+        env.reset()
+
+    # ラウンド中の一時バッファ
+    round_buffer: List[RoundStep] = []
+
+    while steps < n_steps:
+        obs0 = env.get_obs(0)
+        obs1 = env.get_obs(1)
+        sv0  = env.get_state_vector(0)
+
+        bid0, t0 = agent.select_action(obs0, sv0)
+
+        if self_play:
+            sv1  = env.get_state_vector(1)
+            bid1, _ = agent.select_action(obs1, sv1)
+        else:
+            bid1 = rule_based_bid(obs1)
+
+        obs_list, rewards, done, info = env.step([bid0, bid1])
+
+        # 競りに勝ったか判定（P0が勝者かどうか）
+        won = (info.get("winner") == 0)
+
+        # このターンをRoundBufferに一時保存（報酬は後付け）
+        round_buffer.append(RoundStep(
+            transition  = t0,
+            bid_stones  = bid0,
+            held_stones = obs0["my_hand"],
+            won_auction = won,
+        ))
+
+        steps += 1
+
+        # ── ラウンド終了時: 遡って評価 ────────────────────
+        if info["round_end"] or done:
+            ranked = info.get("ranked", [])
+            adds   = info.get("score_adds", [0, 0])
+
+            # ラウンド全体の相対得点（大きな報酬の基準）
+            round_reward = float(adds[0]) - float(adds[1])
+            total_turns = len(round_buffer) 
+
+            for turn_index, rs in enumerate(round_buffer):
+                # 各ターンの入札を遡って評価
+                step_reward = _evaluate_bid_retroactively(
+                    rs,
+                    ranked,
+                    adds,
+                    turn_index  = turn_index,   # ← 追加
+                    total_turns = total_turns,  # ← 追加
+                )
+
+                # ラウンド全体の結果も少し加味する
+                step_reward += round_reward * 0.1
+
+                rs.transition.reward = step_reward
+                rs.transition.done   = done
+                agent.buffer.push(rs.transition)
+                total_reward += step_reward
+
+            # ラウンドバッファをリセット
+            round_buffer.clear()
+
+            # ゲーム終了ボーナスは最後のステップにのみ付与
+            if done:
+                bonus = win_bonus if info.get("game_winner") == 0 else -win_bonus
+                # Bufferの最後の遷移に追加
+                if agent.buffer.transitions:
+                    agent.buffer.transitions[-1].reward += bonus
+                    total_reward += bonus
+                env.reset()
+
+    # ラウンド途中でn_stepsに達した場合、未評価分はそのままBufferに積む
+    for rs in round_buffer:
+        rs.transition.reward = 0.0
+        rs.transition.done   = False
+        agent.buffer.push(rs.transition)
 
     return total_reward, steps
 
@@ -341,6 +553,54 @@ def evaluate_vs_greedy(
             wins += 1
 
     return wins / n_games
+
+def evaluate_vs_rule_based_1000(
+    agent:   PPOAgent,
+    n_games: int = 50,
+) -> Tuple[float, float, float]:
+    """
+    学習済みエージェントを P0、ルールベースを P1 として n_games 戦させる。
+    1000点先取ルールで対戦し、双方の平均得点と勝率を返す。
+
+    Returns
+    -------
+    avg_score_p0 : P0（学習エージェント）の平均最終得点
+    avg_score_p1 : P1（ルールベース）の平均最終得点
+    win_rate     : P0 の勝率
+    """
+    env = FafnirEnv(score_to_win=1000)  # 1000点先取ルール
+    wins = 0
+    total_score_p0 = 0
+    total_score_p1 = 0
+
+    for _ in range(n_games):
+        env.reset()
+        done = False
+
+        while not done:
+            obs0 = env.get_obs(0)
+            obs1 = env.get_obs(1)
+            sv0  = env.get_state_vector(0)
+
+            bid0, _ = agent.select_action(obs0, sv0)
+            bid1    = rule_based_bid(obs1)
+
+            _, _, done, info = env.step([bid0, bid1])
+
+        # ゲーム終了時の得点を記録
+        final_score_p0 = env.game.players[0].score
+        final_score_p1 = env.game.players[1].score
+        total_score_p0 += final_score_p0
+        total_score_p1 += final_score_p1
+
+        if info.get("game_winner") == 0:
+            wins += 1
+
+    avg_score_p0 = total_score_p0 / n_games
+    avg_score_p1 = total_score_p1 / n_games
+    win_rate     = wins / n_games
+
+    return avg_score_p0
 
 
 # =============================================================================
@@ -413,12 +673,12 @@ def train(args: argparse.Namespace):
                 print(f"\n🔄 [iter {iter_i}] 自己対戦フェーズへ移行 （理由: {reason}）\n")
 
         # ── データ収集 ──
-        total_reward, _ = collect_rollout(
-            env        = env,
-            agent      = agent,
-            n_steps    = args.n_steps,
-            win_bonus  = args.win_bonus,
-            self_play  = self_play,    # ← フラグを渡すだけ
+        total_reward, _ = collect_rollout_with_round_eval(
+            env       = env,
+            agent     = agent,
+            n_steps   = args.n_steps,
+            win_bonus = args.win_bonus,
+            self_play = self_play,
         )
         mean_reward = total_reward / args.n_steps
 
@@ -452,6 +712,12 @@ def train(args: argparse.Namespace):
             print(
                 f"  ★ 評価 [iter {iter_i}] フェーズ={phase_str}"
                 f"  vs ルールベース勝率: {win_rate:.1%}"
+            )
+
+            win_num = evaluate_vs_rule_based_1000(agent, n_games=args.eval_games) #内部ではルールベース
+            print(
+                f"  ★ 評価 [iter {iter_i}] フェーズ={phase_str}"
+                f"  vs 1000点先取得点平均: {win_num}"
             )
 
         # 6. ログ記録
