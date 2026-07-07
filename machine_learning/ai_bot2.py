@@ -12,7 +12,7 @@ import socketio
 # ★ 変更①: policy_wrapper をインポートしてモデルをロード
 from policy_wrapper import ModelPolicy
 
-MODEL_PATH = "machine_learning/checkpoints_ver4/model_iter04000.pt"  # ← 使いたいチェックポイントに変更
+MODEL_PATH = "machine_learning/checkpoints_ver5/model_iter93500.pt"  # ← 使いたいチェックポイントに変更
 _policy = ModelPolicy(model_path=MODEL_PATH, deterministic=True)
 
 sio = socketio.AsyncClient(reconnection=True)

@@ -85,7 +85,7 @@ COLORS = ["red", "orange", "yellow", "green", "blue"]
 GOLD = "gold"
 ALL_COLORS = [GOLD] + COLORS          # インデックス順: 0=gold,1=red,...,5=blue
 
-STATE_DIM = 23                        # fafnir_env.get_state_vector() の出力次元
+STATE_DIM = 47                     # fafnir_env.get_state_vector() の出力次元
 MAX_BID_PER_COLOR = 5                 # 1色あたり最大何枚まで入札を考慮するか
 NUM_COLORS = len(ALL_COLORS)          # 6
 
