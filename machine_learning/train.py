@@ -30,8 +30,10 @@ train.py
                    │
   ┌────────────────▼────────────────┐
   │ 3. 定期評価 (EVAL_INTERVAL ごと) │
-  │    ・貪欲法 Bot と N 戦させる     │
-  │    ・勝率をログに記録             │
+  │    ・Apex EV Maximizer(ルール    │
+  │      ベース) と N 戦させる       │
+  │      (EVAL_SCORE_TO_WIN 点先取) │
+  │    ・平均得点差(自分-相手)を記録 │
   └────────────────┬────────────────┘
                    │
   ┌────────────────▼────────────────┐
@@ -78,17 +80,15 @@ import argparse
 import os
 import random
 import time
+from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
 from fafnir_env import (
-    COLORS,
     GOLD,
-    PENALTY_THRESHOLD,
     FafnirEnv,
 )
-from network import ALL_COLORS
 from agent import PPOAgent
 
 # =============================================================================
@@ -99,44 +99,88 @@ N_ITERS       = 2000   # 総イテレーション数
 EVAL_INTERVAL = 50     # 評価頻度（イテレーション単位）
 SAVE_INTERVAL = 100    # 保存頻度（イテレーション単位）
 EVAL_GAMES    = 50     # 評価ゲーム数
+EVAL_SCORE_TO_WIN = 1000  # 評価ゲームの先取点数（本番サーバーと同じ設定）
+# 学習ロールアウト用の先取点数。fafnir_env.SCORE_TO_WIN（現在1000）をそのまま使うと
+# 1ゲームが平均500ターン超かかり、n_steps=512のロールアウト内でゲームが終わらず
+# score/round が数百〜千超まで際限なく増え続ける。これが BatchNorm の入力正規化
+# 統計（my_score/opp_score/round の次元）を破壊し、value_loss が数百万〜数十億に
+# 発散する原因になっていたため、短いエピソードで頻繁に完結するよう明示的に分離する。
+TRAIN_SCORE_TO_WIN = 40
 WIN_BONUS     = 10.0   # ゲーム勝利ボーナス報酬
 CHECKPOINT_DIR = "checkpoints"
 LOG_PATH       = "train_log.csv"
 
 
 # =============================================================================
-# 貪欲法ボット（評価用対戦相手）
+# Apex EV Maximizer（評価用対戦相手）
+# clients/ai_bot_ohashi1.py の get_dynamic_score()/smart_bid() を
+# FafnirEnv の obs 形式に移植したもの。ロジックは変更していない。
 # =============================================================================
-def greedy_bid(obs: Dict[str, Any]) -> List[str]:
+def _apex_dynamic_score(c: str, my_counts: Counter, discard_counts: Counter) -> float:
     """
-    捨て場の情報から色ランクを推定し、
-    手元価値が低い色から1枚入札する貪欲法。
+    その色が最終的に1位/2位になれるポテンシャルを採点する。
+    """
+    if c == GOLD:
+        return 100.0  # 金は別格
+    if discard_counts[c] >= 3:
+        return -10.0  # 捨て場に多い = 他人が持っていない = 暴落確定
+    return (my_counts[c] * 2.0) - (discard_counts[c] * 3.0)
+
+
+def apex_bid(obs: Dict[str, Any]) -> List[str]:
+    """
+    Apex EV Maximizer: ゴミの最大投棄 + 高EVオファーへの最小限のKeeper支払いで入札する。
     評価時の対戦相手として使用する。
     """
-    hand      = obs["my_hand"]
-    trash     = obs["trash"]
-    offer_set = set(obs["offer"])
+    hand = obs["my_hand"]
+    if not hand:
+        return []
 
-    non_gold  = {c: trash.get(c, 0) for c in COLORS}
-    ranked    = sorted(non_gold, key=lambda c: (-non_gold[c], COLORS.index(c)))
-    first     = ranked[0] if ranked else None
-    second    = ranked[1] if len(ranked) > 1 else None
+    offer_list = list(obs.get("offer") or [])
+    forbidden = set(offer_list)
+    trash_pile = list(obs.get("trash_pile") or [])
+    discard_counts = Counter(obs.get("trash") or {})
+    my_counts = Counter(hand)
 
-    def hold_value(gem: str) -> float:
-        if gem == GOLD:
-            return 1.0
-        cnt = hand.count(gem)
-        if cnt >= PENALTY_THRESHOLD:
-            return 0.0
-        if gem == first:
-            return 3.0
-        if gem == second:
-            return 2.0
-        return -1.0
+    # 1. すべての色（手札＋捨て場＋場）のポテンシャルを評価
+    all_colors = set(hand) | set(trash_pile) | set(offer_list)
+    scores = {c: _apex_dynamic_score(c, my_counts, discard_counts) for c in all_colors}
 
-    candidates = [g for g in hand if g not in offer_set]
-    candidates.sort(key=lambda g: (hold_value(g), COLORS.index(g) if g in COLORS else -1))
-    return [candidates[0]] if candidates else []
+    # 2. 手札の保護対象（Keeper）を決定する（上位2色、ただし死んでいる色は除く）
+    normal_colors = [c for c in scores if c != GOLD]
+    normal_colors.sort(key=lambda c: scores[c], reverse=True)
+    keepers = set()
+    if len(normal_colors) > 0 and scores[normal_colors[0]] > -2.0:
+        keepers.add(normal_colors[0])
+    if len(normal_colors) > 1 and scores[normal_colors[1]] > -2.0:
+        keepers.add(normal_colors[1])
+
+    # 3. EV計算用の価値マッピング（金・Keeper = +1.5点 / それ以外 = -1.0点）
+    ev_val = {c: (1.5 if (c == GOLD or c in keepers) else -1.0) for c in all_colors}
+
+    # 4. オファー（場）の合計期待値
+    offer_ev = sum(ev_val[c] for c in offer_list)
+
+    # 5. 入札候補（禁じられた色を除外）
+    valid_stones = [c for c in hand if c not in forbidden]
+    valid_trash = [c for c in valid_stones if ev_val[c] == -1.0]
+    valid_keepers = [c for c in valid_stones if ev_val[c] == 1.5]
+
+    # 6. ゴミの最大投棄ロジック
+    if valid_trash:
+        if offer_ev + len(valid_trash) > 0.1:
+            return valid_trash
+        return []
+
+    # 7. Keeperと金のみの場合: 場が高EVならKeeperを最小限支払って取りに行く
+    if offer_ev >= 2.0 and valid_keepers:
+        valid_keepers.sort(key=lambda c: scores.get(c, 0))
+        max_k = int((offer_ev - 0.5) / 1.5)
+        if max_k > 0:
+            bid_size = min(len(valid_keepers), max_k, max(1, len(offer_list)))
+            return valid_keepers[:bid_size]
+
+    return []
 
 
 # =============================================================================
@@ -145,7 +189,7 @@ def greedy_bid(obs: Dict[str, Any]) -> List[str]:
 class Logger:
     """
     学習ログを CSV に書き出す。
-    イテレーションごとの loss・報酬・勝率を記録する。
+    イテレーションごとの loss・報酬・評価得点差を記録する。
     """
 
     def __init__(self, path: str):
@@ -153,7 +197,7 @@ class Logger:
         # ヘッダを書く（上書きモード）
         with open(path, "w") as f:
             f.write("iter,elapsed_sec,policy_loss,value_loss,entropy,"
-                    "mean_reward,win_rate_vs_greedy\n")
+                    "mean_reward,eval_margin_vs_apex\n")
 
     def write(
         self,
@@ -161,9 +205,9 @@ class Logger:
         elapsed:           float,
         stats:             Dict[str, float],
         mean_reward:       float,
-        win_rate:          Optional[float],
+        eval_margin:       Optional[float],
     ):
-        win_str = f"{win_rate:.4f}" if win_rate is not None else ""
+        eval_str = f"{eval_margin:.2f}" if eval_margin is not None else ""
         line = (
             f"{iter_i},"
             f"{elapsed:.1f},"
@@ -171,7 +215,7 @@ class Logger:
             f"{stats.get('value_loss',  0):.4f},"
             f"{stats.get('entropy',     0):.4f},"
             f"{mean_reward:.4f},"
-            f"{win_str}\n"
+            f"{eval_str}\n"
         )
         with open(self.path, "a") as f:
             f.write(line)
@@ -234,8 +278,11 @@ def collect_rollout(
             else:
                 step_reward -= win_bonus
 
+        # GAE の伝播はラウンド単位で打ち切る（手札・オファーがリセットされる
+        # サブエピソード境界のため）。ゲーム終了は必ずラウンド終了と同時に
+        # 起こるので、round_end だけを見れば両方をカバーできる。
         t0.reward = step_reward
-        t0.done   = done
+        t0.done   = info["round_end"]
         agent.buffer.push(t0)
 
         total_reward += step_reward
@@ -248,40 +295,45 @@ def collect_rollout(
 
 
 # =============================================================================
-# 評価（貪欲法 Bot との対戦）
+# 評価（Apex EV Maximizer との対戦）
 # =============================================================================
-def evaluate_vs_greedy(
-    agent:      PPOAgent,
-    n_games:    int = 50,
+def evaluate_vs_apex(
+    agent:        PPOAgent,
+    n_games:      int = 50,
+    score_to_win: int = EVAL_SCORE_TO_WIN,
 ) -> float:
     """
-    学習済みエージェントを P0、貪欲法を P1 として n_games 戦させ、
-    エージェントの勝率を返す。
+    学習済みエージェントを P0、Apex EV Maximizer（ルールベース）を P1 として
+    score_to_win 点先取のゲームを n_games 戦させ、
+    ゲーム終了時点での (P0の得点 - P1の得点) の平均値を返す。
     """
-    env = FafnirEnv()
-    wins = 0
+    env = FafnirEnv(score_to_win=score_to_win)
+    total_margin = 0.0
 
     for _ in range(n_games):
         env.reset()
         done = False
+        info: Dict[str, Any] = {}
 
         while not done:
             obs0 = env.get_obs(0)
             obs1 = env.get_obs(1)
             sv0  = env.get_state_vector(0)
 
-            # P0: 学習済みエージェント（deterministic モードで安定評価）
+            # P0: 学習中のエージェント（現在の方策でサンプリング）
             bid0, _ = agent.select_action(obs0, sv0)
 
-            # P1: 貪欲法
-            bid1 = greedy_bid(obs1)
+            # P1: Apex EV Maximizer（ルールベース）
+            bid1 = apex_bid(obs1)
 
             _, _, done, info = env.step([bid0, bid1])
 
-        if info.get("game_winner") == 0:
-            wins += 1
+        # done=True は必ず round_end と同時に立つので、この時点の scores が
+        # ゲーム終了時点での最終スコア
+        scores = info["scores"]
+        total_margin += scores[0] - scores[1]
 
-    return wins / n_games
+    return total_margin / n_games
 
 
 # =============================================================================
@@ -311,7 +363,7 @@ def train(args: argparse.Namespace):
     print("=" * 60)
 
     # ── 初期化 ──
-    env    = FafnirEnv()
+    env    = FafnirEnv(score_to_win=TRAIN_SCORE_TO_WIN)
     agent  = PPOAgent(
         gamma      = args.gamma,
         lam        = args.lam,
@@ -371,13 +423,13 @@ def train(args: argparse.Namespace):
             )
 
         # 5. 定期評価
-        win_rate = None
+        eval_margin = None
         if iter_i % args.eval_interval == 0:
-            win_rate = evaluate_vs_greedy(agent, n_games=args.eval_games)
+            eval_margin = evaluate_vs_apex(agent, n_games=args.eval_games)
             print(
                 f"  ★ 評価 [iter {iter_i}]"
-                f"  vs 貪欲法 勝率: {win_rate:.1%}"
-                f"  ({int(win_rate * args.eval_games)}/{args.eval_games} 勝)"
+                f"  vs Apex EV Maximizer（{EVAL_SCORE_TO_WIN}点先取×{args.eval_games}戦）"
+                f"  平均得点差(自分-相手): {eval_margin:+.1f}"
             )
 
         # 6. ログ記録
@@ -386,7 +438,7 @@ def train(args: argparse.Namespace):
             elapsed     = elapsed,
             stats       = stats,
             mean_reward = mean_reward,
-            win_rate    = win_rate,
+            eval_margin = eval_margin,
         )
 
         # 7. チェックポイント保存

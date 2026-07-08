@@ -7,7 +7,8 @@ network.py
 =============================================================================
 
 【入力】
-  fafnir_env.py の get_state_vector() が返す 23次元ベクトル。
+  fafnir_env.py の get_state_vector() が返す 47次元ベクトル
+  （基本23次元 + 入札履歴〔勝敗×色ごとの累積入札枚数〕24次元）。
   生の値は枚数・スコアなど単位がバラバラなので、
   まず BatchNorm で正規化してからエンコーダに渡す。
 
@@ -85,7 +86,7 @@ COLORS = ["red", "orange", "yellow", "green", "blue"]
 GOLD = "gold"
 ALL_COLORS = [GOLD] + COLORS          # インデックス順: 0=gold,1=red,...,5=blue
 
-STATE_DIM = 23                        # fafnir_env.get_state_vector() の出力次元
+STATE_DIM = 47                        # fafnir_env.get_state_vector() の出力次元
 MAX_BID_PER_COLOR = 5                 # 1色あたり最大何枚まで入札を考慮するか
 NUM_COLORS = len(ALL_COLORS)          # 6
 

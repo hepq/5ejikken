@@ -118,7 +118,7 @@ from network import (
 # =============================================================================
 @dataclass
 class Transition:
-    state:       List[float]   # 状態ベクトル (23次元)
+    state:       List[float]   # 状態ベクトル (47次元)
     action:      List[int]     # 各色の入札枚数 (6次元)
     log_prob:    float         # log π_old(a|s)
     reward:      float         # そのステップの報酬

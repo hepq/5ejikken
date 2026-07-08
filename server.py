@@ -1,4 +1,5 @@
 # server.py
+import sys
 import random
 import time
 from dataclasses import dataclass, field
@@ -6,6 +7,15 @@ from typing import Dict, List, Optional, Any, Tuple
 
 import socketio
 from fastapi import FastAPI
+
+# ログに絵文字を含む石の色表示（_summ_counts）を print() するため、
+# Windows のデフォルトコンソール(cp932等)だと UnicodeEncodeError で
+# イベントハンドラごとクラッシュする（join_room 中に発生すると
+# 2人目のプレイヤーに player_assigned が届かなくなる）。
+# stdout/stderr を明示的に UTF-8 にして防ぐ。
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 
 # =========================
 # Constants

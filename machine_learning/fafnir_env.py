@@ -35,7 +35,7 @@ STONE_COUNT: Dict[str, int] = {
 TRASH_LIMIT = 6
 SEED_TRASH_AT_ROUND_START = 3
 POINT_CHIP = 1
-SCORE_TO_WIN = 40
+SCORE_TO_WIN = 1000
 
 PENALTY_THRESHOLD = 5  # 同色をこれ以上持つとその色は0点
 
@@ -60,6 +60,13 @@ class GameState:
     round: int = 1
     turn: int = 1
     phase: str = "BIDDING"
+    # 入札履歴（ラウンドごとにリセット）: プレイヤー番号(0/1) -> 色 -> 累積入札枚数
+    bid_win_counts: List[Dict[str, int]] = field(
+        default_factory=lambda: [{c: 0 for c in [GOLD] + COLORS} for _ in range(2)]
+    )
+    bid_lose_counts: List[Dict[str, int]] = field(
+        default_factory=lambda: [{c: 0 for c in [GOLD] + COLORS} for _ in range(2)]
+    )
 
 
 # =============================================================================
@@ -219,6 +226,10 @@ def _reset_for_new_round(game: GameState):
     _setup_offer(game)
     game.caretaker = 0
 
+    # 入札履歴はラウンドごとにリセットする（直近ラウンドの傾向のみを反映）
+    game.bid_win_counts = [{c: 0 for c in [GOLD] + COLORS} for _ in range(2)]
+    game.bid_lose_counts = [{c: 0 for c in [GOLD] + COLORS} for _ in range(2)]
+
 
 # =============================================================================
 # Auction resolve  (server.py の resolve_auction() と同じロジック)
@@ -253,6 +264,14 @@ def _resolve_auction(
             winner = min(non_ct) if non_ct else ct
         else:
             winner = min(candidates)
+
+    loser = 1 - winner
+
+    # ── 入札履歴の更新（勝敗×色ごとの入札枚数） ──
+    for c in bids[winner]:
+        game.bid_win_counts[winner][c] = game.bid_win_counts[winner].get(c, 0) + 1
+    for c in bids[loser]:
+        game.bid_lose_counts[loser][c] = game.bid_lose_counts[loser].get(c, 0) + 1
 
     # 勝者処理
     used = bids[winner]
@@ -465,6 +484,11 @@ class FafnirEnv:
             "round": game.round,
             "turn": game.turn,
             "phase": game.phase,
+            # 入札履歴（今ラウンド中、勝敗×色ごとの累積入札枚数）
+            "bid_win_counts": dict(game.bid_win_counts[player_index]),
+            "bid_lose_counts": dict(game.bid_lose_counts[player_index]),
+            "opp_bid_win_counts": dict(game.bid_win_counts[1 - player_index]),
+            "opp_bid_lose_counts": dict(game.bid_lose_counts[1 - player_index]),
         }
 
     # ------------------------------------------------------------------
@@ -484,7 +508,14 @@ class FafnirEnv:
           相手のスコア              : 1次元
           ラウンド数                : 1次元
           ケアテーカーが自分か       : 1次元
-        合計: 23次元
+                                    小計: 23次元
+          入札履歴 (今ラウンド中、勝敗×色ごとの累積入札枚数):
+            自分が勝利した入札 (色ごと合計) : 6次元
+            自分が敗北した入札 (色ごと合計) : 6次元
+            相手が勝利した入札 (色ごと合計) : 6次元
+            相手が敗北した入札 (色ごと合計) : 6次元
+                                    小計: 24次元
+        合計: 47次元
         """
         obs = self.get_obs(player_index)
         all_colors = [GOLD] + COLORS
@@ -513,7 +544,16 @@ class FafnirEnv:
             1.0 if obs["caretaker"] == player_index else 0.0,
         ]
 
-        return my_vec + opp_vec + trash_vec + offer_vec + meta_vec
+        # 入札履歴（勝敗×色ごとの累積入札枚数、今ラウンド中のみ）
+        history_self_win = [float(obs["bid_win_counts"].get(c, 0)) for c in all_colors]
+        history_self_lose = [float(obs["bid_lose_counts"].get(c, 0)) for c in all_colors]
+        history_opp_win = [float(obs["opp_bid_win_counts"].get(c, 0)) for c in all_colors]
+        history_opp_lose = [float(obs["opp_bid_lose_counts"].get(c, 0)) for c in all_colors]
+
+        return (
+            my_vec + opp_vec + trash_vec + offer_vec + meta_vec
+            + history_self_win + history_self_lose + history_opp_win + history_opp_lose
+        )
 
     # ------------------------------------------------------------------
     # Utility
