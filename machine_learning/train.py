@@ -67,6 +67,8 @@ train.py
   SAVE_INTERVAL= 100   何イテレーションごとに保存するか
   EVAL_GAMES   = 50    評価時の対戦ゲーム数
   WIN_BONUS    = 10    ゲーム勝利/敗北のボーナス報酬
+  C2_START     = 0.05  entropy_bonus 係数の学習開始時の値
+  C2_END       = 0.01  entropy_bonus 係数の学習終了時の値（線形にゆっくり減衰）
 
 =============================================================================
 ■ 依存ライブラリ
@@ -107,6 +109,10 @@ EVAL_SCORE_TO_WIN = 1000  # 評価ゲームの先取点数（本番サーバー�
 # 発散する原因になっていたため、短いエピソードで頻繁に完結するよう明示的に分離する。
 TRAIN_SCORE_TO_WIN = 40
 WIN_BONUS     = 10.0   # ゲーム勝利ボーナス報酬
+# entropy_bonus 係数(c2)のスケジュール。学習序盤は高めにして探索を促し、
+# 終盤に向けて線形にゆっくり下げる（c2一定だとentropyが早期に収束しやすいため）。
+C2_START      = 0.05   # 学習開始時の c2
+C2_END        = 0.01   # 学習終了時の c2
 CHECKPOINT_DIR = "checkpoints"
 LOG_PATH       = "train_log.csv"
 
@@ -337,6 +343,22 @@ def evaluate_vs_apex(
 
 
 # =============================================================================
+# entropy_bonus 係数(c2)のスケジュール
+# =============================================================================
+def entropy_coef_schedule(iter_i: int, n_iters: int, c2_start: float, c2_end: float) -> float:
+    """
+    現在のイテレーションに応じた c2 を線形補間で求める。
+    iter_i=1 で c2_start、iter_i=n_iters で c2_end になるように、
+    学習の進み具合 (0.0〜1.0) に応じて線形にゆっくり下げる。
+    """
+    if n_iters <= 1:
+        return c2_end
+    progress = (iter_i - 1) / (n_iters - 1)
+    progress = min(max(progress, 0.0), 1.0)
+    return c2_start + (c2_end - c2_start) * progress
+
+
+# =============================================================================
 # チェックポイント保存
 # =============================================================================
 def save_checkpoint(agent: PPOAgent, iter_i: int, checkpoint_dir: str):
@@ -358,6 +380,7 @@ def train(args: argparse.Namespace):
     print(f"  SAVE_INTERVAL: {args.save_interval}")
     print(f"  EVAL_GAMES   : {args.eval_games}")
     print(f"  WIN_BONUS    : {args.win_bonus}")
+    print(f"  C2 (entropy) : {args.c2_start} → {args.c2_end}（線形減衰）")
     print(f"  checkpoint   : {args.checkpoint_dir}")
     print(f"  log          : {args.log_path}")
     print("=" * 60)
@@ -372,7 +395,7 @@ def train(args: argparse.Namespace):
         epochs     = args.epochs,
         batch_size = args.batch_size,
         c1         = args.c1,
-        c2         = args.c2,
+        c2         = args.c2_start,
     )
     logger = Logger(args.log_path)
 
@@ -407,7 +430,8 @@ def train(args: argparse.Namespace):
             _, last_val = agent.net(last_x)
         last_value = last_val.item()
 
-        # 3. PPO 更新
+        # 3. PPO 更新（entropy_bonus 係数 c2 は序盤高め→終盤ゆっくり低めのスケジュールで毎回更新）
+        agent.c2 = entropy_coef_schedule(iter_i, args.n_iters, args.c2_start, args.c2_end)
         stats = agent.update(last_value=last_value)
 
         # 4. 進捗表示
@@ -420,6 +444,7 @@ def train(args: argparse.Namespace):
                 f"  policy_loss={stats.get('policy_loss', 0):+.4f}"
                 f"  value_loss={stats.get('value_loss', 0):.2f}"
                 f"  entropy={stats.get('entropy', 0):.3f}"
+                f"  c2={agent.c2:.4f}"
             )
 
         # 5. 定期評価
@@ -475,7 +500,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--epochs",     type=int,   default=4,     help="1バッファあたりの更新回数")
     p.add_argument("--batch-size", type=int,   default=64,    help="ミニバッチサイズ")
     p.add_argument("--c1",         type=float, default=0.5,   help="value_loss 係数")
-    p.add_argument("--c2",         type=float, default=0.01,  help="entropy_bonus 係数")
+    p.add_argument("--c2-start",   type=float, default=C2_START, help="entropy_bonus 係数の学習開始時の値")
+    p.add_argument("--c2-end",     type=float, default=C2_END,   help="entropy_bonus 係数の学習終了時の値（線形減衰の終点）")
 
     # ファイルパス
     p.add_argument("--checkpoint-dir", type=str, default=CHECKPOINT_DIR, help="チェックポイント保存先")
