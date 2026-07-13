@@ -8,8 +8,8 @@ echo サーバーの立ち上がりを待機しています...
 timeout /t 3 /nobreak > nul
 
 echo AIボットを起動しています...
-start "AI Bot: Machine Learning2" python clients/ai_bot_ohashi1.py --url http://localhost:8765 --room room1 --name ai_bot_ohashi
-start "AI Bot: Machine Learning" python machine_learning\ai_bot.py --url http://localhost:8765 --room room1 --name ai_bot_machine_learning
+start "AI Bot: Machine Learning2" python clients/ai_bot_kusakabe.py --url http://localhost:8765 --room room1 --name ai_bot_teki
+start "AI Bot: Machine Learning" python dqn\ai_bot_dqn.py --url http://localhost:8765 --room room1 --name ai_bot_machine_learning
 
 echo 観戦者を起動しています...
 python clients\spectator_gui.py --url http://localhost:8765 --room room1

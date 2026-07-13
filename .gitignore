@@ -1,5 +1,6 @@
 **/__pycache__/**
 machine_learning/checkpoints/**
+dqn/checkpoints/**
 venv/
 env/
 .venv/

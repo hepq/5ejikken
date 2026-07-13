@@ -20,12 +20,21 @@ PALETTE = {
     "entropy":  "#4ECDC4",
     "reward":   "#FFD166",
     "winrate":  "#A78BFA",
+    "evalmargin": "#A78BFA",
     "grid":     "#2a2a3a",
     "bg":       "#12121e",
     "panel":    "#1b1b2e",
     "text":     "#e0e0f0",
     "subtext":  "#8888aa",
 }
+
+# 評価指標の列名は train.py の変更履歴で変わってきた。
+# 古いログ（勝率0〜1）と新しいログ（得点差、マイナスあり）の両方に対応する。
+EVAL_COLUMN_CANDIDATES = [
+    "eval_margin_vs_apex",   # 現行: (自分の得点 - 相手の得点) の平均
+    "eval_score_vs_apex",    # 旧: 自分の得点の平均
+    "win_rate_vs_greedy",    # 最古: 貪欲法に対する勝率(0〜1)
+]
 
 def moving_avg(series, window=10):
     return series.rolling(window, min_periods=1).mean()
@@ -41,8 +50,16 @@ def make_fig(title, color):
     ax.set_xlabel("Iteration", color=PALETTE["subtext"], fontsize=9)
     return fig, ax
 
+def find_eval_column(df: pd.DataFrame):
+    """ログに含まれる評価指標の列名を優先順位に従って探す。無ければ None。"""
+    for col in EVAL_COLUMN_CANDIDATES:
+        if col in df.columns and df[col].notna().any():
+            return col
+    return None
+
+
 def plot(df: pd.DataFrame):
-    has_winrate = "win_rate_vs_greedy" in df.columns and df["win_rate_vs_greedy"].notna().any()
+    eval_col = find_eval_column(df)
     iters = df["iter"]
 
     # ---- 1. Policy Loss ----
@@ -84,20 +101,31 @@ def plot(df: pd.DataFrame):
     plt.tight_layout()
     plt.show()
 
-    # ---- 5. Win Rate (if available) ----
-    if has_winrate:
-        fig, ax = make_fig("Win Rate vs Greedy", PALETTE["winrate"])
-        ax.set_ylabel("Win Rate", color=PALETTE["subtext"], fontsize=9)
-        wr = df["win_rate_vs_greedy"].dropna()
-        wr_iters = df.loc[wr.index, "iter"]
-        ax.plot(wr_iters, wr, color=PALETTE["winrate"], alpha=0.4, linewidth=1)
-        ax.plot(wr_iters, moving_avg(wr), color=PALETTE["winrate"], linewidth=2, label="Moving Average")
-        ax.axhline(0.5, color=PALETTE["subtext"], linewidth=0.8, linestyle=":", label="50% baseline")
-        ax.set_ylim(0, 1)
-        ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:.0%}"))
+    # ---- 5. 評価指標 (eval_margin_vs_apex / 旧形式にも対応) ----
+    if eval_col is not None:
+        is_win_rate = eval_col == "win_rate_vs_greedy"
+        title = "Win Rate vs Greedy" if is_win_rate else "Eval Score Margin vs Apex  (Self − Opponent)"
+
+        fig, ax = make_fig(title, PALETTE["evalmargin"])
+        ax.set_ylabel("Win Rate" if is_win_rate else "Score Margin", color=PALETTE["subtext"], fontsize=9)
+
+        ev = df[eval_col].dropna()
+        ev_iters = df.loc[ev.index, "iter"]
+        ax.plot(ev_iters, ev, color=PALETTE["evalmargin"], alpha=0.4, linewidth=1)
+        ax.plot(ev_iters, moving_avg(ev), color=PALETTE["evalmargin"], linewidth=2, label="Moving Average")
+
+        if is_win_rate:
+            ax.axhline(0.5, color=PALETTE["subtext"], linewidth=0.8, linestyle=":", label="50% baseline")
+            ax.set_ylim(0, 1)
+            ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:.0%}"))
+        else:
+            ax.axhline(0, color=PALETTE["subtext"], linewidth=0.8, linestyle=":", label="0 (Even)")
+
         ax.legend(fontsize=8, labelcolor=PALETTE["subtext"], facecolor=PALETTE["panel"], edgecolor=PALETTE["grid"])
         plt.tight_layout()
         plt.show()
+    else:
+        print("[INFO] 評価指標の列が見つからないか、値が全て空のため評価グラフはスキップします。")
 
 
 if __name__ == "__main__":

@@ -1,1 +1,3 @@
 python train.py --n-iters 2000 --n-steps 512 --eval-games 10 --checkpoint-dir checkpoints/checkpoints_ver2
+
+python train.py --n-iters 2000 --n-steps 512 --eval-games 10 --checkpoint-dir checkpoints/checkpoints_ver3
